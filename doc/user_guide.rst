@@ -287,7 +287,17 @@ A typical ghost-GA calculation for a single correlated fragment proceeds as foll
    c. ``fragment.solve_impurity(mu, T=T)`` — solve the embedding Hamiltonian and update the impurity target expectation values.
    d. ``fragment.update_self_energy(T=T)`` — Update the parameters  :math:`R` and :math:`\Lambda` of the self-rnergy via the saddle point equations :eq:`saddle_R` and :eq:`saddle_lambda`.
       parameters :math:`R` and :math:`\Lambda` from the density matrix.
-   e. Mix old and new parameters and check convergence.
+   e. Check convergence, and otherwise mix old and new parameters. ``gem.mixing`` has a linear
+      mixer and Anderson acceleration (``AndersonMixer``), which needs far fewer iterations,
+      most of all near a transition::
+
+         mixer = AndersonMixer(beta=0.5)
+         for it in range(itmax):
+             mixer.save([fragment])          # parameters at the start of the iteration
+             ...                             # steps a-d
+             if converged:
+                 break
+             mixer.mix([fragment])           # parameters of the next iteration
 
 5. **Extract observables** — ``fragment.compute_Z()`` for the quasiparticle
    weight, ``fragment.denMat`` for the impurity density matrix.
