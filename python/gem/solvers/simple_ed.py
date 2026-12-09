@@ -842,7 +842,8 @@ class SimpleED(gemSolver):
         coef = np.array(H1E).ravel()
         coef[np.abs(coef) < 1e-8] = 0
         dtype = np.result_type(self.data_type, coef.dtype)
-        Hone = csc_matrix((coef_map @ coef.astype(dtype), indices, indptr),
+        # copies: eliminate_zeros prunes indices/indptr in place, and these belong to the cache
+        Hone = csc_matrix((coef_map @ coef.astype(dtype), indices.copy(), indptr.copy()),
                           shape=(hsize, hsize), dtype=dtype)
         Hone.eliminate_zeros()
         return Hone
