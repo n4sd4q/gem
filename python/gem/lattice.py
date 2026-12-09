@@ -11,7 +11,7 @@ import warnings
 from scipy.linalg import block_diag
 from scipy.optimize import brentq, bisect
 from .fragment import Fragment
-from .utilities import calc_nf, calc_Fermi
+from .utilities import calc_nf, calc_Fermi, calc_nf_batch, calc_Fermi_array
 from .delta_fit import build_H
 from .mpi import resolve_comm, split_range, allreduce_array, allreduce_scalar
 from numba import jit
@@ -85,6 +85,16 @@ class Lattice():
         '''Iterate over the (ek, wk) pairs owned by this rank.'''
         return zip(self.eks[self.k0:self.k1], self.wks[self.k0:self.k1])
 
+    # k-points per batch in the sums over k: large enough to leave the Python overhead behind,
+    # small enough to keep the batched matrices in memory (4096 x 64 x 64 complex = 268 MB)
+    k_batch = 4096
+
+    def _my_k_batches(self):
+        '''Iterate over batches (eks, wks) of the k-points owned by this rank.'''
+        for a in range(self.k0, self.k1, self.k_batch):
+            b = min(a + self.k_batch, self.k1)
+            yield self.eks[a:b], self.wks[a:b]
+
     def solve_qp(self, Fragments_list, T=0.0, Tsmearing=0.0):
         """
         Solve quasiparticle problem using the self-energies passed as a list of Fragment objects.
@@ -112,11 +122,14 @@ class Lattice():
 
         self.Delta_p_tot = np.zeros( (nbath_tot,nbath_tot), dtype=complex )
         self.ERD_tot   = np.zeros( (nimp_tot ,nbath_tot), dtype=complex )
-        for ek,wk in self._my_ks():
-            Hk_qp = self.Rtot @ ek @ self.Rtot.T.conj() + self.Ltot
-            Dk = calc_nf(Hk_qp,Tuse).T
-            self.Delta_p_tot += wk*Dk
-            self.ERD_tot   += wk*(ek @ self.Rtot.T.conj() @ Dk.T)
+        Rdag = self.Rtot.T.conj()
+        # batched over k: Delta_p = sum_k w_k nf_k^T, ERD = sum_k w_k e_k R^dag nf_k,
+        # with nf_k = calc_nf(R e_k R^dag + Lambda)
+        for eks, wks in self._my_k_batches():
+            eR = eks @ Rdag
+            nf = calc_nf_batch(self.Rtot @ eR + self.Ltot, Tuse)
+            self.Delta_p_tot += np.tensordot(wks, nf, axes=1).T
+            self.ERD_tot     += np.tensordot(wks, eR @ nf, axes=1)
         allreduce_array(self.comm, self.Delta_p_tot)
         allreduce_array(self.comm, self.ERD_tot)
 
@@ -222,10 +235,9 @@ class Lattice():
         def qp_density( mu, T, Lqp, Rqp):
             dens=0.0
             Lmu = Lqp - mu* Rqp @ np.eye(Rqp.shape[1]) @Rqp.T.conj()
-            for ek,wk in self._my_ks():
-                Hk_qp = Rqp @ ek @ Rqp.T.conj() + Lmu
-                ekvals = np.linalg.eigvalsh(Hk_qp)
-                dens += np.sum(calc_Fermi(ekvals/T))*wk
+            for eks, wks in self._my_k_batches():
+                ekvals = np.linalg.eigvalsh(Rqp @ eks @ Rqp.T.conj() + Lmu)
+                dens += np.sum(calc_Fermi_array(ekvals/T), axis=-1) @ wks
             # allreduce, not reduce: the bisection below runs on every rank and
             # must see the same density
             return allreduce_scalar(self.comm, dens)
@@ -380,10 +392,11 @@ class Lattice():
         self.Ltot = block_diag(*[F.Lambda for F in Fragments_list])
 
         ekin = 0.0
-        for ek,wk in self._my_ks():
-            Hk_qp = self.Rtot @ ek @ self.Rtot.T.conj() + self.Ltot
-            Dk = calc_nf(Hk_qp,Tuse).T
-            ekin += wk*np.sum( ( np.dot(self.Rtot, np.dot(ek, self.Rtot.T.conj() ) ) ) * Dk )
+        # batched over k: ekin = sum_k w_k Tr[(R e_k R^dag) nf_k]
+        for eks, wks in self._my_k_batches():
+            Hk = self.Rtot @ eks @ self.Rtot.T.conj()
+            nf = calc_nf_batch(Hk + self.Ltot, Tuse)
+            ekin += np.einsum('k,kab,kba->', wks, Hk, nf)
         return allreduce_scalar(self.comm, ekin)
 
     def compute_functional(self, Fragments_list , T=0.0, Tsmearing=0.0):
@@ -415,10 +428,9 @@ class Lattice():
         #Quasiparticle part of the functional
         # only this term is a k sum: Omega_imps and Omega_mix are per-fragment
         # and already identical on every rank
-        for ek,wk in self._my_ks():
-            Hk_qp = self.Rtot @ ek @ self.Rtot.T.conj() + self.Ltot
-            ekvals = np.linalg.eigvalsh(Hk_qp)
-            Omega_qp += np.sum(np.log(1+np.exp(-ekvals/Tuse) ) )*wk
+        for eks, wks in self._my_k_batches():
+            ekvals = np.linalg.eigvalsh(self.Rtot @ eks @ self.Rtot.T.conj() + self.Ltot)
+            Omega_qp += np.sum(np.log(1+np.exp(-ekvals/Tuse) ), axis=-1) @ wks
         Omega_qp = -Tuse*allreduce_scalar(self.comm, Omega_qp)
         #Mixed part of the functional
         for F in Fragments_list:

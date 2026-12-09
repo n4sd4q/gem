@@ -214,6 +214,24 @@ def calc_Fermi(x):
             f.append(0)
     return np.array(f)
 
+def calc_Fermi_array(x):
+    '''
+    calc_Fermi for an array of any shape, without Python loops: 1/(1+exp(x)) for |x| <= 50,
+    1 below and 0 above.
+    '''
+    x = np.asarray(x, dtype=np.float64)
+    f = 1. / (1 + np.exp(np.clip(x, -50, 50)))
+    return np.where(np.abs(x) <= 50, f, np.where(x < -50, 1., 0.))
+
+def calc_nf_batch(H, T):
+    '''
+    calc_nf for a stack of Hermitian matrices H[..., n, n]: V f(E/T) V^dag for each of them,
+    with one batched diagonalization.
+    '''
+    evals, evecs = np.linalg.eigh(H / T)
+    func = calc_Fermi_array(evals)
+    return (evecs * func[..., None, :]) @ evecs.conj().swapaxes(-1, -2)
+
 @jit(nopython=True)
 def calc_nf(H,T):
     """

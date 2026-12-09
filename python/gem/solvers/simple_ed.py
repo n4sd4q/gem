@@ -5,7 +5,7 @@
 #######################################################
 
 import warnings
-from scipy.sparse import csc_matrix, coo_matrix, triu
+from scipy.sparse import csc_matrix, coo_matrix, csr_matrix, triu
 from scipy.sparse.linalg import eigsh, LinearOperator
 from scipy.linalg import eigh
 import numpy as np
@@ -185,6 +185,7 @@ class SimpleED(gemSolver):
         self.V2E            = None  # cached interaction tensor for rebuild check
         self.prev_gs_list   = [None] * self.nloc
         self.tb_terms       = None  # cached two-body term list, matrix-free only
+        self._one_body_maps = {}    # per-sector maps used by _build_one_body
 
         lookup_max = self.solver_params.get('mf_lookup_max_norb', 22)
 
@@ -830,15 +831,52 @@ class SimpleED(gemSolver):
     def _build_one_body(self, H1E, hsize, denmat_op, upper=False):
         '''
         Build one-body Hamiltonian block in a given basis.
+
+        The block sum_ij H1E[i, j] c^dag_i c_j is one sparse matrix-vector product: the map from
+        the flattened coefficients to the nonzero entries of a fixed CSC pattern is built once per
+        sector (:meth:`_one_body_map`), instead of norb^2 sparse additions at every call. As
+        before, coefficients below 1e-8 are dropped and with ``upper=True`` only c^dag_i c_j with
+        i >= j enter.
         '''
-        Hone = csc_matrix((hsize, hsize), dtype=self.data_type)
+        coef_map, indices, indptr = self._one_body_map(hsize, denmat_op, upper)
+        coef = np.array(H1E).ravel()
+        coef[np.abs(coef) < 1e-8] = 0
+        dtype = np.result_type(self.data_type, coef.dtype)
+        Hone = csc_matrix((coef_map @ coef.astype(dtype), indices, indptr),
+                          shape=(hsize, hsize), dtype=dtype)
+        Hone.eliminate_zeros()
+        return Hone
+
+    def _one_body_map(self, hsize, denmat_op, upper):
+        '''
+        Sparse map from the flattened one-body coefficients h[i, j] (index i*norb + j) to the
+        data array of the one-body block, with the CSC pattern (indices, indptr) of all the
+        operators c^dag_i c_j of the sector. Cached per operator dictionary and per ``upper``.
+        '''
+        key = (id(denmat_op), upper)
+        cached = self._one_body_maps.get(key)
+        if cached is not None and cached[0] is denmat_op:
+            return cached[1]
+
+        rows, cols, signs, pairs = [], [], [], []
         for i in range(self.norb):
             for j in range(self.norb):
                 # c^dag_i c_j with i > j is strictly upper triangular (sorted basis)
-                if np.abs(H1E[i, j]) < 1e-8 or (upper and i < j):
+                if upper and i < j:
                     continue
-                Hone += H1E[i, j] * denmat_op[(i, j)]
-        return Hone
+                op = denmat_op[(i, j)].tocoo()
+                rows.append(op.row); cols.append(op.col); signs.append(op.data)
+                pairs.append(np.full(op.nnz, i * self.norb + j))
+        rows, cols = np.concatenate(rows).astype(np.int64), np.concatenate(cols).astype(np.int64)
+        # position of each entry in column-major order = CSC order of the result
+        unique, slot = np.unique(cols * hsize + rows, return_inverse=True)
+        coef_map = csr_matrix((np.concatenate(signs).astype(np.float64),
+                               (slot.ravel(), np.concatenate(pairs))),
+                              shape=(len(unique), self.norb**2))
+        indices = (unique % hsize).astype(np.int32)
+        indptr = np.searchsorted(unique // hsize, np.arange(hsize + 1)).astype(np.int32)
+        self._one_body_maps[key] = (denmat_op, (coef_map, indices, indptr))
+        return coef_map, indices, indptr
 
     def _build_two_body(self, Umatrix, basis, hsize):
         '''
